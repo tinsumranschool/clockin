@@ -193,15 +193,20 @@ th{background:var(--bg-pattern);padding:10px 12px;font-weight:600;font-size:12.5
 td{padding:10px 12px;border-bottom:1px solid var(--border-color);vertical-align:middle;font-variant-numeric:tabular-nums}
 tbody tr:last-child td{border-bottom:none}
 tbody tr:hover td{background:color-mix(in srgb,var(--primary) 3%,transparent)}
-.table-name{font-weight:600;display:flex;align-items:center;gap:4px}
+.table-name{font-weight:600}
+.name-cell{display:flex;align-items:center;min-width:0}
+.name-cell .nm{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.date-nowrap{white-space:nowrap;font-variant-numeric:tabular-nums}
 .row-latest-day td{background:color-mix(in srgb,var(--primary) 6%,transparent)}
 .latest-day-label{display:inline-block;font-size:10.5px;font-weight:700;background:var(--primary-soft);color:var(--primary);border-radius:999px;padding:1px 8px;margin-left:6px;vertical-align:middle}
 .skeleton-row td{position:relative;overflow:hidden;color:transparent!important;border-bottom:1px solid var(--card-bg);background:var(--bg-pattern)}
 .skeleton-row td::after{content:"";position:absolute;inset:0;background:linear-gradient(90deg,transparent,color-mix(in srgb,var(--card-bg) 60%,transparent),transparent);transform:translateX(-100%);animation:shimmerRow 1.4s infinite}
 @keyframes shimmerRow{100%{transform:translateX(100%)}}
-.cell-name-mobile{display:flex;flex-direction:column;align-items:center;gap:3px;text-align:center}
-.cell-name-mobile .avatar-xs{margin-right:0;width:28px;height:28px}
-.cell-name-mobile .cell-label{font-size:11.5px;font-weight:600;line-height:1.2;word-break:break-word;max-width:64px}
+.cell-name-mobile{display:flex;flex-direction:column;align-items:center;justify-content:center;gap:4px;text-align:center;width:100%}
+.cell-name-mobile .avatar-xs,.cell-name-mobile > div{margin:0 auto!important;width:34px!important;height:34px!important}
+.cell-name-mobile .cell-label{display:block;font-size:12px;font-weight:600;line-height:1.25;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;max-width:100%}
+.mob-first{display:flex;flex-direction:column;align-items:center;gap:3px;width:100%}
+.mob-first .date-nowrap{font-size:11px;color:var(--text-muted)}
 
 /* ===== โมดัล ===== */
 .modal-overlay{position:fixed;inset:0;background:rgba(10,12,16,.5);backdrop-filter:blur(3px);-webkit-backdrop-filter:blur(3px);z-index:100;display:none;align-items:center;justify-content:center;padding:16px}
@@ -273,6 +278,8 @@ body.dark .flatpickr-day,body.dark .flatpickr-weekday,body.dark .flatpickr-curre
   td:nth-child(2),td:nth-child(3),th:nth-child(2),th:nth-child(3){white-space:nowrap;min-width:44px}
   td:last-child{word-break:break-word;max-width:90px}
   #reportsTableWrap{max-height:55vh}
+  #dailyReportBody td:first-child,#termReportBody td:first-child{width:92px;min-width:92px;max-width:92px;text-align:center}
+  th:first-child{width:92px}
   .latest-day-label{display:none}
   .form-row-3{grid-template-columns:1fr 1fr}
   .form-row-3 > *:last-child{grid-column:1/-1}
@@ -1229,17 +1236,50 @@ document.addEventListener('DOMContentLoaded', initDatePickers);
 const AudioContext = window.AudioContext || window.webkitAudioContext;
 let audioCtx;
 function initAudio() { if (!audioCtx) audioCtx = new AudioContext(); if (audioCtx.state === 'suspended') audioCtx.resume(); }
+// เสียง "ติ๊ก" สั้น ๆ แบบปุ่มตั้งค่าใน iPhone (สังเคราะห์ ไม่ต้องโหลดไฟล์)
+let _tickBuf = null;
 function playClickSound() {
   initAudio(); if (!audioCtx) return;
-  const osc = audioCtx.createOscillator();
-  const gain = audioCtx.createGain();
-  osc.type = 'sine';
-  osc.frequency.setValueAtTime(600, audioCtx.currentTime);
-  osc.frequency.exponentialRampToValueAtTime(300, audioCtx.currentTime + 0.1);
-  gain.gain.setValueAtTime(0.3, audioCtx.currentTime);
-  gain.gain.exponentialRampToValueAtTime(0.01, audioCtx.currentTime + 0.1);
-  osc.connect(gain); gain.connect(audioCtx.destination);
-  osc.start(); osc.stop(audioCtx.currentTime + 0.1);
+  const ctx = audioCtx, t = ctx.currentTime;
+  if (!_tickBuf) {
+    const len = Math.floor(ctx.sampleRate * 0.012);
+    _tickBuf = ctx.createBuffer(1, len, ctx.sampleRate);
+    const d = _tickBuf.getChannelData(0);
+    for (let i = 0; i < len; i++) d[i] = (Math.random() * 2 - 1) * Math.pow(1 - i / len, 6);
+  }
+  // คลิกใส ๆ (noise ผ่าน band-pass)
+  const src = ctx.createBufferSource(); src.buffer = _tickBuf;
+  const bp = ctx.createBiquadFilter(); bp.type = 'bandpass'; bp.frequency.value = 3800; bp.Q.value = 0.9;
+  const g1 = ctx.createGain(); g1.gain.value = 0.55;
+  src.connect(bp); bp.connect(g1); g1.connect(ctx.destination);
+  src.start(t);
+  // "ตัวเสียง" ทึบ ๆ สั้นมาก ให้ฟีลแบบ tock
+  const osc = ctx.createOscillator(); osc.type = 'sine';
+  osc.frequency.setValueAtTime(1500, t);
+  osc.frequency.exponentialRampToValueAtTime(900, t + 0.018);
+  const g2 = ctx.createGain();
+  g2.gain.setValueAtTime(0.0001, t);
+  g2.gain.exponentialRampToValueAtTime(0.12, t + 0.002);
+  g2.gain.exponentialRampToValueAtTime(0.0001, t + 0.03);
+  osc.connect(g2); g2.connect(ctx.destination);
+  osc.start(t); osc.stop(t + 0.035);
+}
+// สั่นเบา ๆ ตอนกดปุ่ม (Android: vibrate / iPhone iOS 18+: ใช้สวิตช์ระบบสร้าง haptic)
+let _hapticEl = null;
+function hapticTap() {
+  try {
+    if (navigator.vibrate) { navigator.vibrate(12); return; }
+    if (!_hapticEl) {
+      _hapticEl = document.createElement('label');
+      _hapticEl.setAttribute('aria-hidden', 'true');
+      _hapticEl.style.cssText = 'position:fixed;left:-9999px;top:0;width:1px;height:1px;overflow:hidden;opacity:0;pointer-events:none';
+      const inp = document.createElement('input');
+      inp.type = 'checkbox'; inp.setAttribute('switch', ''); inp.tabIndex = -1;
+      _hapticEl.appendChild(inp);
+      document.body.appendChild(_hapticEl);
+    }
+    _hapticEl.click();
+  } catch (e) {}
 }
 function playWelcomeVoice() {
   if (sessionStorage.getItem('welcomePlayed')) return;
@@ -1252,7 +1292,7 @@ function playWelcomeVoice() {
 }
 document.addEventListener('click', (e) => {
   initAudio();
-  if (e.target.closest('button') || e.target.closest('.tab') || e.target.closest('.nav-item') || e.target.closest('.action-btn')) playClickSound();
+  if (e.target.closest('button') || e.target.closest('.tab') || e.target.closest('.nav-item') || e.target.closest('.action-btn')) { playClickSound(); hapticTap(); }
 });
 document.body.addEventListener('click', function initWelcome() {
   playWelcomeVoice();
@@ -2055,6 +2095,13 @@ function avatarForMobile(picSrc, firstName) {
   </div>`;
 }
 
+function shortDateLabel(str) {
+  const m = String(str || '').match(/^(\d{1,2})\/([^\/]+)\/(\d{4})$/);
+  if (!m) return String(str || '');
+  let mon = m[2];
+  if (/^\d+$/.test(mon)) mon = THAI_MONTHS_SHORT[parseInt(mon, 10) - 1] || mon;
+  return `${parseInt(m[1], 10)} ${mon} ${m[3].slice(-2)}`;
+}
 function getDisplayTime(time, note, type) {
   let timeStr = time && time !== '-' ? time : '-';
   if (type === 'in') {
@@ -2091,7 +2138,7 @@ function renderDailyReport(records) {
     const picSrc = r.profilePic || (state.user && state.user.fullName === r.fullName ? state.user.profilePic : null);
     const nameCell = isMobile
       ? avatarForMobile(picSrc, getFirstName(r.fullName))
-      : `${avatarFor(picSrc, r.fullName)} ${esc(getFirstName(r.fullName))}`;
+      : `<div class="name-cell">${avatarFor(picSrc, r.fullName)}<span class="nm">${esc(getFirstName(r.fullName))}</span></div>`;
       
     const inDisplay = getDisplayTime(r.inTime, r.note, 'in');
     const outDisplay = getDisplayTime(r.outTime, r.note, 'out');
@@ -2218,12 +2265,12 @@ function renderReportsTable(records, opts = {}) {
     if (isMobile) {
       if (mgr) {
         firstColHtml = `
-          <div style="display:flex;flex-direction:column;align-items:center;gap:2px;">
+          <div class="mob-first">
             ${avatarForMobile(picSrc, displayName)}
-            <span style="font-size:0.65rem;color:var(--text-muted);text-align:center;">${esc(r.date)}</span>
+            <span class="date-nowrap">${esc(shortDateLabel(r.date))}</span>
           </div>`;
       } else {
-        firstColHtml = `<span style="font-size:0.75rem;font-weight:700;">${esc(r.date)}</span>`;
+        firstColHtml = `<span class="date-nowrap" style="font-size:0.8rem;font-weight:700;">${esc(shortDateLabel(r.date))}</span>`;
       }
     } else {
       if (mgr) {
@@ -2231,9 +2278,9 @@ function renderReportsTable(records, opts = {}) {
           <div style="display:flex; align-items:center; margin-bottom:4px;">
             ${avatarFor(picSrc, r.name)} <b>${esc(displayName)}</b>${latestLabel}
           </div>
-          <span style="font-size:0.75rem;color:var(--text-muted); margin-left:40px;">${esc(r.date)}</span>`;
+          <span class="date-nowrap" style="font-size:0.75rem;color:var(--text-muted); margin-left:38px;">${esc(r.date)}</span>`;
       } else {
-        firstColHtml = `<b>${esc(r.date)}</b>${latestLabel}`;
+        firstColHtml = `<b class="date-nowrap">${esc(r.date)}</b>${latestLabel}`;
       }
     }
 
