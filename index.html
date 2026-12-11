@@ -6,6 +6,8 @@
 <title>TimeTrack Pro — ระบบลงเวลาทำงาน</title>
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="preconnect" href="https://script.google.com">
+<link rel="preconnect" href="https://script.googleusercontent.com">
 <link href="https://fonts.googleapis.com/css2?family=Mali:wght@400;500;600;700&family=Prompt:wght@300;400;500;600;700&display=swap" rel="stylesheet">
 <!-- Flatpickr for Date Picker -->
 <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/flatpickr/dist/flatpickr.min.css">
@@ -552,6 +554,15 @@ tr.row-latest-day:hover td { background: color-mix(in srgb, var(--primary) 14%, 
 
 <script>
 // ============================================================
+// Frontend v9.8.9 (performance)
+//  - ลดการยิง API ซ้ำซ้อน (เดิม poll ทุก 1.5 วินาที → ตอนนี้ 15 วินาที)
+//  - หยุด poll ระหว่างที่กำลังบันทึกข้อมูล ไม่ให้แย่งคิวเซิร์ฟเวอร์
+//  - ใส่ timeout + retry ให้ทุกคำขอ (ไม่หมุนค้างตลอดไป)
+//  - เปิดแอปแล้วแสดงหน้าหลักทันทีจากข้อมูลที่จำไว้ ไม่ต้องรอ
+//  - เน็ตช้าไม่เด้งออกจากระบบอีกต่อไป (ออกเฉพาะ Session หมดอายุจริง)
+// ============================================================
+
+// ============================================================
 // THEME ENGINE
 // ============================================================
 function applyTheme() {
@@ -707,9 +718,21 @@ document.body.addEventListener('click', function initWelcome() {
 // CONFIG & STATE
 // ============================================================
 const API_URL = 'https://script.google.com/macros/s/AKfycbyDE1PsL1XNzxMAWFsG54064zml4FJONUOKWPvof5BvZyKxqD_XOznzpamM8j1JrS4/exec';
-const CACHE_TTL_REPORTS = 4 * 1000;
-const CACHE_TTL_DAILY   = 2 * 1000;
-const POLL_INTERVAL_MS  = 1500;  // ⚡ real-time: 1.5s (เดิม 2s)
+const CACHE_TTL_REPORTS = 20 * 1000;
+const CACHE_TTL_DAILY   = 10 * 1000;
+// ⚡ เดิม 1.5 วินาที ทำให้ Apps Script คิวเต็ม (ทุกเครื่องยิงพร้อมกัน) จนปุ่มอื่นค้าง
+const POLL_INTERVAL_MS  = 15000;
+const STATUS_THROTTLE_MS = 30000;
+const PENDING_THROTTLE_MS = 60000;
+
+// ⚡ timeout ต่อคำขอ — ไม่ให้ปุ่มหมุนค้างตลอดไป
+const API_TIMEOUT_READ_MS  = 30000;
+const API_TIMEOUT_WRITE_MS = 60000;
+const API_TIMEOUT_LONG_MS  = 120000;
+// คำสั่งอ่านอย่างเดียว ยิงซ้ำได้อย่างปลอดภัยถ้าเน็ตสะดุด
+const READ_CMDS = ['login','getInitData','getTodayStatus','getDailyReport','getReports','getPendingCounts',
+                   'getSettings','getMyInfo','admin_listPending','admin_getPendingLeaves','admin_listUsers'];
+const LONG_CMDS = ['exportPDF','updateProfile','admin_updateUser','admin_migrateSheets'];
 
 const state = {
   token: localStorage.getItem('tt_token') || '',
@@ -738,7 +761,9 @@ const state = {
   dailyLoadingKey: null,
   pollTimer: null,
   userDict: {},
-  isPendingLeaveLocked: false
+  isPendingLeaveLocked: false,
+  writesInFlight: 0,
+  sessionReady: false
 };
 
 function esc(s) {
@@ -775,27 +800,49 @@ function dmyToMsClient(str) {
   return new Date(y, mIdx, parseInt(m[1], 10)).getTime();
 }
 
+const sleep = ms => new Promise(r => setTimeout(r, ms));
+
+// ⚡ api() ใหม่: มี timeout, retry สำหรับคำสั่งอ่าน, และนับคำขอเขียนที่กำลังทำงาน
 async function api(cmd, extra = {}) {
+  const isRead = READ_CMDS.indexOf(cmd) >= 0;
+  const timeout = LONG_CMDS.indexOf(cmd) >= 0 ? API_TIMEOUT_LONG_MS : (isRead ? API_TIMEOUT_READ_MS : API_TIMEOUT_WRITE_MS);
+  const maxTry = isRead ? 2 : 1;
+  if (!isRead) state.writesInFlight++;
   try {
-    const res = await fetch(API_URL, {
-      method: 'POST',
-      headers: { 'Content-Type': 'text/plain;charset=utf-8' },
-      body: JSON.stringify({ cmd, token: state.token, ...extra })
-    });
-    const data = await res.json();
-    if (data && data.code === 'AUTH' && cmd !== 'login' && cmd !== 'logout' && state.token) {
-      forceLogout(data.message);
+    for (let attempt = 1; attempt <= maxTry; attempt++) {
+      const ctrl = (typeof AbortController !== 'undefined') ? new AbortController() : null;
+      const timer = ctrl ? setTimeout(() => ctrl.abort(), timeout) : null;
+      try {
+        const res = await fetch(API_URL, {
+          method: 'POST',
+          headers: { 'Content-Type': 'text/plain;charset=utf-8' },
+          body: JSON.stringify({ cmd, token: state.token, ...extra }),
+          signal: ctrl ? ctrl.signal : undefined
+        });
+        const data = await res.json();
+        if (data && data.code === 'AUTH' && cmd !== 'login' && cmd !== 'logout' && state.token) {
+          forceLogout(data.message);
+        }
+        return data;
+      } catch (err) {
+        if (attempt < maxTry) { await sleep(800); continue; }
+        if (err && err.name === 'AbortError') {
+          return { success: false, message: 'เซิร์ฟเวอร์ตอบช้าเกินไป กรุณาลองใหม่อีกครั้ง' };
+        }
+        return { success: false, message: 'เชื่อมต่อเซิร์ฟเวอร์ไม่สำเร็จ' };
+      } finally {
+        if (timer) clearTimeout(timer);
+      }
     }
-    return data;
-  } catch (err) {
-    return { success: false, message: 'เชื่อมต่อเซิร์ฟเวอร์ไม่สำเร็จ' };
+  } finally {
+    if (!isRead) state.writesInFlight--;
   }
 }
 function forceLogout(msg) {
   localStorage.removeItem('tt_token');
   localStorage.removeItem('tt_user');
   sessionStorage.removeItem('voicePlayed');
-  state.token = ''; state.user = null;
+  state.token = ''; state.user = null; state.sessionReady = false;
   clearAllCaches();
   stopPolling();
   state.dailyDateAuto = true;
@@ -842,18 +889,24 @@ function clearAllCaches() {
   state.isPendingLeaveLocked = false;
 }
 
-// ⚡ แก้: ลด redundant API calls ตอน poll — เรียก checkTodayStatus แบบมี throttle
-// และ checkPendingCounts แบบมี throttle ทำให้ loadDailyReport ได้ bandwidth เต็ม
-function pollTick() {
-  if (document.hidden || !state.token) return;
+// ⚡ poll: ไม่ยิงซ้อน, ไม่ยิงระหว่างกำลังบันทึก, ไม่ยิงก่อนโหลด session เสร็จ
+let _pollBusy = false;
+async function pollTick() {
+  if (document.hidden || !state.token || !state.sessionReady) return;
+  if (state.writesInFlight > 0 || _pollBusy) return;
   const activeScreen = document.querySelector('.screen.active');
   if (!activeScreen) return;
-  if (activeScreen.id === 'dashboardScreen') {
-    loadDailyReport(false, true);
-    checkTodayStatus();                          // ⚡ ไม่ force — ใช้ throttle 10s
-    if (isManager()) checkPendingCounts();       // ⚡ ไม่ force — ใช้ throttle 15s
-  } else if (activeScreen.id === 'reportsScreen') {
-    loadReports(false, true);
+  _pollBusy = true;
+  try {
+    if (activeScreen.id === 'dashboardScreen') {
+      await loadDailyReport(false, true);
+      checkTodayStatus();                          // throttle 30 วินาที
+      if (isManager()) checkPendingCounts();       // throttle 60 วินาที
+    } else if (activeScreen.id === 'reportsScreen') {
+      await loadReports(false, true);
+    }
+  } finally {
+    _pollBusy = false;
   }
 }
 function startPolling() {
@@ -863,20 +916,24 @@ function startPolling() {
 function stopPolling() {
   if (state.pollTimer) { clearInterval(state.pollTimer); state.pollTimer = null; }
 }
-document.addEventListener('visibilitychange', () => {
-  if (!document.hidden && state.token) {
+
+// ⚡ เดิม visibilitychange + focus ยิงพร้อมกัน 2 ชุด และโหลดทุกหน้า → รวมเป็นชุดเดียว เฉพาะหน้าที่เปิดอยู่
+let _lastWakeRefresh = 0;
+function refreshActiveScreen() {
+  if (!state.token || !state.sessionReady) return;
+  if (Date.now() - _lastWakeRefresh < 5000) return;
+  _lastWakeRefresh = Date.now();
+  const active = document.querySelector('.screen.active');
+  if (!active) return;
+  if (active.id === 'dashboardScreen') {
     loadDailyReport(true);
-    loadReports(true);
     checkTodayStatus(true);
-  }
-});
-window.addEventListener('focus', () => {
-  if (state.token) {
-    loadDailyReport(true);
+  } else if (active.id === 'reportsScreen') {
     loadReports(true);
-    checkTodayStatus(true);
   }
-});
+}
+document.addEventListener('visibilitychange', () => { if (!document.hidden) refreshActiveScreen(); });
+window.addEventListener('focus', refreshActiveScreen);
 
 function refreshDashboardMode() {
   if (!state.user) return;
@@ -884,6 +941,15 @@ function refreshDashboardMode() {
   document.getElementById('attendanceForm').style.display = isAdmin ? 'none' : 'block';
   document.getElementById('adminNotice').style.display = isAdmin ? 'block' : 'none';
   document.getElementById('adminBtn').style.display = isManager() ? 'flex' : 'none';
+}
+
+function renderUserHeader(u) {
+  if (!u) return;
+  document.getElementById('dashName').textContent = getFirstName(u.fullName);
+  document.getElementById('dashRole').textContent = `${u.username} · ${u.position || 'ครู'}`;
+  document.getElementById('dashPic').src = u.profilePic || 'https://via.placeholder.com/64';
+  const rptAvatar = document.getElementById('reportsPdfAvatar');
+  if (rptAvatar) rptAvatar.src = u.profilePic || '';
 }
 
 function showScreen(name) {
@@ -901,7 +967,7 @@ function showScreen(name) {
 
   if (name === 'dashboardScreen' && state.user) {
     refreshDashboardMode();
-    checkTodayStatus(true);
+    checkTodayStatus();   // ⚡ ไม่ force — ถ้าเพิ่งโหลดมาไม่ต้องยิงซ้ำ
     loadDailyReport();
   }
   if (name === 'reportsScreen') {
@@ -956,7 +1022,8 @@ function getGPS() {
         else if (err.code === 3) msg = 'หมดเวลาค้นหา GPS';
         reject(new Error(msg));
       },
-      { enableHighAccuracy: true, timeout: 20000, maximumAge: 10000 }
+      // ⚡ ยอมใช้ตำแหน่งที่เครื่องจำไว้ไม่เกิน 30 วินาที → ได้ผลเร็วขึ้นมาก
+      { enableHighAccuracy: true, timeout: 15000, maximumAge: 30000 }
     );
   });
 }
@@ -993,7 +1060,7 @@ document.getElementById('loginForm').addEventListener('submit', async (e) => {
   const password = document.getElementById('loginPassword').value;
   const remember = document.getElementById('rememberMe').checked;
   if (!username || !password) return toast('กรอกข้อมูลให้ครบ', 'error');
-  state.loadingAuth = true; btn.disabled = true; btn.innerHTML = '<span class="spinner"></span> กำลังโหลด...';
+  state.loadingAuth = true; btn.disabled = true; btn.innerHTML = '<span class="spinner"></span> กำลังเข้าสู่ระบบ...';
   const res = await api('login', { username, password });
   if (!res.success) {
     state.loadingAuth = false; btn.disabled = false; btn.textContent = '🚀 เข้าสู่ระบบ';
@@ -1009,7 +1076,9 @@ document.getElementById('loginForm').addEventListener('submit', async (e) => {
     localStorage.removeItem('tt_user');
   }
   sessionStorage.removeItem('voicePlayed');
-  await initUserSession();
+  btn.innerHTML = '<span class="spinner"></span> กำลังโหลดข้อมูล...';
+  const ok = await initUserSession();
+  if (!ok && state.token) toast('เข้าสู่ระบบแล้ว แต่โหลดข้อมูลไม่สำเร็จ กรุณาลองใหม่', 'error');
   state.loadingAuth = false; btn.disabled = false; btn.textContent = '🚀 เข้าสู่ระบบ';
 });
 
@@ -1064,16 +1133,13 @@ async function initUserSession() {
   state.todayPendingLeave = res.todayPendingLeave;
   state.approvedList = res.approvedList || [];
   state.lastStatusFetch = Date.now();
+  state.sessionReady = true;
 
-  document.getElementById('dashName').textContent = getFirstName(state.user.fullName);
-  const displayPos = state.user.position || 'ครู';
-  document.getElementById('dashRole').textContent = `${state.user.username} · ${displayPos}`;
-  document.getElementById('dashPic').src = state.user.profilePic || 'https://via.placeholder.com/64';
-  const rptAvatar = document.getElementById('reportsPdfAvatar');
-  if (rptAvatar) rptAvatar.src = state.user.profilePic || '';
+  renderUserHeader(state.user);
 
   fillSettingsForm(res.settings);
   updateActionButtonsUI();
+  setSubmitReady(true);
   
   if (datePickers['dailyDate']) {
     datePickers['dailyDate'].setDate(new Date(), true);
@@ -1083,9 +1149,16 @@ async function initUserSession() {
   }
   state.dailyDateAuto = true;
 
-  if (isManager()) checkPendingCounts(true);   // ⚡ force ครั้งแรกหลัง login
+  if (isManager()) checkPendingCounts(true);
   showScreen('dashboardScreen');
   return true;
+}
+
+function setSubmitReady(ready) {
+  const btn = document.getElementById('submitBtn');
+  if (!btn) return;
+  if (ready) { btn.disabled = false; btn.innerHTML = '📍 บันทึกข้อมูล'; }
+  else { btn.disabled = true; btn.innerHTML = '<span class="spinner"></span> กำลังโหลดข้อมูล...'; }
 }
 
 function fillSettingsForm(s) {
@@ -1116,15 +1189,14 @@ function applyUserUpdate(u) {
   }
   if (changed) {
     refreshDashboardMode();
-    if (isManager()) checkPendingCounts(true);   // ⚡ force เมื่อ role เปลี่ยน
+    if (isManager()) checkPendingCounts(true);
   }
 }
 
-// ⚡ แก้: เพิ่ม throttle 15s (เดิมยิงทุก 2s ทำให้ Apps Script throttle ทำให้ getDailyReport ช้า)
 let _lastPendingCountFetch = 0;
 async function checkPendingCounts(force = false) {
   if (!isManager()) return;
-  if (!force && Date.now() - _lastPendingCountFetch < 15000) return;
+  if (!force && Date.now() - _lastPendingCountFetch < PENDING_THROTTLE_MS) return;
   _lastPendingCountFetch = Date.now();
   const res = await api('getPendingCounts');
   if (res.success) {
@@ -1138,23 +1210,35 @@ async function checkPendingCounts(force = false) {
   }
 }
 
+// ⚡ เปิดแอปมา: แสดงหน้าหลักทันทีจากข้อมูลที่จำไว้ แล้วค่อยโหลดข้อมูลจริงเบื้องหลัง
+//    และถ้าเน็ตช้า/หลุด จะลองใหม่ ไม่เด้งออกจากระบบ
 (async function checkAuth() {
   if (!state.token || !state.user) return;
-  const ok = await initUserSession();
-  if (!ok) {
-    localStorage.removeItem('tt_token');
-    localStorage.removeItem('tt_user');
-    state.token = ''; state.user = null;
-    showScreen('authScreen');
+  renderUserHeader(state.user);
+  refreshDashboardMode();
+  document.querySelectorAll('.screen').forEach(s => s.classList.remove('active'));
+  document.getElementById('dashboardScreen').classList.add('active');
+  document.getElementById('bottomNav').classList.add('show');
+  document.querySelectorAll('.action-btn').forEach(b => b.disabled = true);
+  setSubmitReady(false);
+
+  for (let attempt = 1; attempt <= 3; attempt++) {
+    const ok = await initUserSession();
+    if (ok) return;
+    if (!state.token) return;          // Session หมดอายุจริง → forceLogout ทำงานแล้ว
+    await sleep(2000 * attempt);
   }
+  setSubmitReady(true);
+  document.querySelectorAll('.action-btn').forEach(b => b.disabled = false);
+  toast('โหลดข้อมูลไม่สำเร็จ กรุณารีเฟรชหน้าเว็บ', 'error');
 })();
 
 document.getElementById('logoutBtn').addEventListener('click', async () => {
-  await api('logout');
+  api('logout');   // ⚡ ไม่ต้องรอผล ออกจากระบบได้ทันที
   localStorage.removeItem('tt_token');
   localStorage.removeItem('tt_user');
   sessionStorage.removeItem('voicePlayed');
-  state.token = ''; state.user = null;
+  state.token = ''; state.user = null; state.sessionReady = false;
   clearAllCaches();
   stopPolling();
   state.dailyDateAuto = true;
@@ -1163,22 +1247,29 @@ document.getElementById('logoutBtn').addEventListener('click', async () => {
   toast('ออกจากระบบแล้ว');
 });
 
+let _statusInFlight = false;
 async function checkTodayStatus(force = false) {
   if (!state.user) return;
-  if (!force && Date.now() - state.lastStatusFetch < 10000) {
+  if (!force && Date.now() - state.lastStatusFetch < STATUS_THROTTLE_MS) {
     updateActionButtonsUI();
     return;
   }
-  const res = await api('getTodayStatus');
-  if (res.success) {
-    state.todayRecord = res.record;
-    state.todayLeave = res.leave;
-    state.todayPendingLeave = res.pendingLeave;
-    state.approvedList = res.approvedList || [];
-    state.lastStatusFetch = Date.now();
-    if (res.settings) state.settings = { ...state.settings, ...res.settings };
-    if (res.user) applyUserUpdate(res.user);
-    updateActionButtonsUI();
+  if (_statusInFlight) return;
+  _statusInFlight = true;
+  try {
+    const res = await api('getTodayStatus');
+    if (res.success) {
+      state.todayRecord = res.record;
+      state.todayLeave = res.leave;
+      state.todayPendingLeave = res.pendingLeave;
+      state.approvedList = res.approvedList || [];
+      state.lastStatusFetch = Date.now();
+      if (res.settings) state.settings = { ...state.settings, ...res.settings };
+      if (res.user) applyUserUpdate(res.user);
+      updateActionButtonsUI();
+    }
+  } finally {
+    _statusInFlight = false;
   }
 }
 
@@ -1324,9 +1415,10 @@ async function checkGPS() {
   gpsEl.className = 'gps-status loading';
   gpsEl.innerHTML = '<span>⏳</span><span>กำลังตรวจสอบตำแหน่ง...</span>';
   try {
-    const pos = await refreshPosition();
-    const dist = haversine(pos.lat, pos.lng, state.settings.officeLat, state.settings.officeLng);
-    if (dist <= state.settings.radius) {
+    const pos = await getFreshPosition();   // ⚡ ใช้ตำแหน่งล่าสุด (≤ 60 วินาที) ถ้ามี
+    const s = state.settings || {};
+    const dist = haversine(pos.lat, pos.lng, s.officeLat, s.officeLng);
+    if (dist <= s.radius) {
       gpsEl.className = 'gps-status ok';
       gpsEl.innerHTML = `<span>✅</span><span>อยู่ในพื้นที่ (${Math.round(dist)} ม.)</span>`;
     } else {
@@ -1374,18 +1466,11 @@ document.getElementById('attendanceForm').addEventListener('submit', async (e) =
       document.getElementById('reasonSection').classList.remove('visible');
       document.querySelectorAll('.action-btn').forEach(b => b.classList.remove('active'));
       state.selectedAction = null;
-      // ⚡ real-time: force refetch ทันที + delayed refetch อีก 2 จังหวะ เพื่อจับ server processing lag
+      // ⚡ เซิร์ฟเวอร์บันทึกเสร็จก่อนตอบกลับแล้ว → โหลดใหม่ครั้งเดียวพอ (เดิมยิง 3 รอบ ~9 คำขอ)
       invalidateAllReportCaches();
       loadDailyReport(true);
       checkTodayStatus(true);
       if (isManager()) checkPendingCounts(true);
-      [600, 1800].forEach(delay => {
-        setTimeout(() => {
-          invalidateAllReportCaches();
-          loadDailyReport(true);
-          checkTodayStatus(true);
-        }, delay);
-      });
     } else {
       toast(res.message, 'error');
       checkTodayStatus(true);
@@ -1405,7 +1490,7 @@ function avatarFor(picSrc, name) {
   const initials = esc(getInitials(name));
   const fallback = `<div style="display:none; width:32px; height:32px; border-radius:50%; background:var(--bg-pattern); border:2px solid var(--border-color); align-items:center; justify-content:center; font-weight:700; color:var(--text-main); margin-right:8px; box-shadow:var(--glow-primary); flex-shrink:0;">${initials}</div>`;
   if (picSrc) {
-    return `<img src="${esc(picSrc)}" class="avatar-xs" onerror="this.style.display='none'; this.nextElementSibling.style.display='flex';">${fallback}`;
+    return `<img src="${esc(picSrc)}" class="avatar-xs" loading="lazy" onerror="this.style.display='none'; this.nextElementSibling.style.display='flex';">${fallback}`;
   }
   return `<div style="width:32px; height:32px; border-radius:50%; background:var(--bg-pattern); border:2px solid var(--border-color); display:flex; align-items:center; justify-content:center; font-weight:700; color:var(--text-main); margin-right:8px; box-shadow:var(--glow-primary); flex-shrink:0;">${initials}</div>`;
 }
@@ -1414,7 +1499,7 @@ function avatarForMobile(picSrc, firstName) {
   const initials = esc(getInitials(firstName));
   if (picSrc) {
     return `<div class="cell-name-mobile">
-      <img src="${esc(picSrc)}" class="avatar-xs" onerror="this.style.display='none'; this.nextElementSibling.style.display='flex';">
+      <img src="${esc(picSrc)}" class="avatar-xs" loading="lazy" onerror="this.style.display='none'; this.nextElementSibling.style.display='flex';">
       <div style="display:none; width:30px; height:30px; border-radius:50%; background:var(--bg-pattern); border:2px solid var(--border-color); align-items:center; justify-content:center; font-weight:700; color:var(--text-main); font-size:0.65rem; flex-shrink:0;">${initials}</div>
       <span class="cell-label">${esc(firstName)}</span>
     </div>`;
@@ -1500,7 +1585,8 @@ async function loadDailyReport(force = false, isPolling = false) {
   const currentVal = `${day}/${mm}/${yyyy}`;
 
   const cacheKey = currentVal;
-  if (state.dailyLoadingKey === cacheKey) return;
+  // ⚡ เดิม: ถ้ามีคำขอเก่าค้างอยู่ คำขอ force (หลังแก้ไข) จะถูกทิ้ง แล้วได้ข้อมูลเก่ามาแสดง
+  if (state.dailyLoadingKey === cacheKey && !force) return;
   const cached = state.dailyReportCache[cacheKey];
   const cacheAge = cached ? (Date.now() - cached.ts) : Infinity;
   const isStale = cacheAge > CACHE_TTL_DAILY;
@@ -1508,15 +1594,17 @@ async function loadDailyReport(force = false, isPolling = false) {
 
   if (cached) {
     if (!isPolling) renderDailyReport(cached.data);
-    if (!needsFetch && !isPolling) return;
+    if (!needsFetch) return;
   } else if (!isPolling) {
     document.getElementById('dailyReportBody').innerHTML = `
       <tr class="skeleton-row"><td>Loading Data</td><td>--:--</td><td>--:--</td><td>Loading...</td></tr>
       <tr class="skeleton-row"><td>Loading Data</td><td>--:--</td><td>--:--</td><td>Loading...</td></tr>`;
   }
   state.dailyLoadingKey = cacheKey;
+  const mySeq = ++_dailySeq;
   try {
     const res = await api('getDailyReport', { date: currentVal });
+    if (mySeq !== _dailySeq) return;   // มีคำขอใหม่กว่าแล้ว ทิ้งผลเก่า
     if (dd.selectedDates[0] !== selectedDate) return;
     if (!res.success) {
       if (!cached && !isPolling) {
@@ -1531,16 +1619,20 @@ async function loadDailyReport(force = false, isPolling = false) {
     state.dailyReportCache[cacheKey] = { data: records, ts: Date.now() };
     if (newHash !== oldHash || !isPolling) renderDailyReport(records);
   } finally {
-    if (state.dailyLoadingKey === cacheKey) state.dailyLoadingKey = null;
+    if (mySeq === _dailySeq && state.dailyLoadingKey === cacheKey) state.dailyLoadingKey = null;
   }
 }
+let _dailySeq = 0;
+let _reportsSeq = 0;
 
 document.getElementById('reportYear').addEventListener('change', () => loadReports());
 document.getElementById('reportTerm').addEventListener('change', () => loadReports());
 document.getElementById('reportMonth').addEventListener('change', () => loadReports());
 
-function renderReportsTable(records) {
+function renderReportsTable(records, opts = {}) {
   const tbody = document.getElementById('termReportBody');
+  const wrapEl = document.getElementById('reportsTableWrap');
+  const savedScroll = wrapEl ? wrapEl.scrollTop : 0;
   state.currentReportRecords = records || [];
 
   if (!records || records.length === 0) {
@@ -1614,6 +1706,11 @@ function renderReportsTable(records) {
       </tr>`;
   }).join('');
 
+  if (opts.keepScroll && wrapEl) {
+    wrapEl.scrollTop = savedScroll;   // ⚡ คงตำแหน่งเดิม ไม่เด้งไปท้ายตารางหลังแก้ไข
+    return;
+  }
+
   setTimeout(() => {
     const wrap = document.getElementById('reportsTableWrap');
     if (!wrap) return;
@@ -1640,15 +1737,16 @@ async function loadReports(force = false, isPolling = false) {
     return;
   }
   const cacheKey = `${year}|${term}|${month}`;
-  if (state.reportsLoadingKey === cacheKey) return;
+  if (state.reportsLoadingKey === cacheKey && !force) return;
+  const keepScroll = isPolling || force;   // ไม่กระโดดเลื่อนตารางตอนรีเฟรช
   const cached = state.reportsCache[cacheKey];
   const cacheAge = cached ? (Date.now() - cached.ts) : Infinity;
   const isStale = cacheAge > CACHE_TTL_REPORTS;
   const needsFetch = force || !cached || isStale;
 
   if (cached) {
-    if (!isPolling) { renderReportsTable(cached.data); updateCacheIndicator(cached.ts); }
-    if (!needsFetch && !isPolling) return;
+    if (!isPolling && !force) { renderReportsTable(cached.data); updateCacheIndicator(cached.ts); }
+    if (!needsFetch) return;
   } else if (!isPolling) {
     document.getElementById('termReportBody').innerHTML = `
       <tr class="skeleton-row"><td>Loading Data</td><td>--:--</td><td>--:--</td><td>Loading...</td><td></td></tr>
@@ -1656,8 +1754,10 @@ async function loadReports(force = false, isPolling = false) {
     updateCacheIndicator(null);
   }
   state.reportsLoadingKey = cacheKey;
+  const mySeq = ++_reportsSeq;
   try {
     const res = await api('getReports', { year, term, month });
+    if (mySeq !== _reportsSeq) return;   // มีคำขอใหม่กว่าแล้ว ทิ้งผลเก่า
     const currentKey = `${document.getElementById('reportYear').value.trim()}|${document.getElementById('reportTerm').value}|${document.getElementById('reportMonth').value}`;
     if (currentKey !== cacheKey) return;
     if (!res.success) {
@@ -1672,11 +1772,11 @@ async function loadReports(force = false, isPolling = false) {
     const oldHash = cached ? JSON.stringify(cached.data) : '';
     state.reportsCache[cacheKey] = { data: records, ts: Date.now() };
     if (newHash !== oldHash || !isPolling) {
-      renderReportsTable(records);
+      renderReportsTable(records, { keepScroll });
       updateCacheIndicator(Date.now());
     }
   } finally {
-    if (state.reportsLoadingKey === cacheKey) state.reportsLoadingKey = null;
+    if (mySeq === _reportsSeq && state.reportsLoadingKey === cacheKey) state.reportsLoadingKey = null;
   }
 }
 
@@ -1712,9 +1812,55 @@ function openEditAttendanceByIdx(i) {
 function closeEditAttendanceModal() {
   document.getElementById('editAttendanceModal').classList.remove('show');
 }
-function afterAttendanceEdited() {
+// แปลง "dd/mm/yyyy(พ.ศ.)" จาก datepicker → "dd/ม.ค./yyyy" แบบที่เซิร์ฟเวอร์ใช้
+function toServerDateStr(s) {
+  const d = thaiDateStrToDate(s);
+  if (!d) return s;
+  return String(d.getDate()).padStart(2, '0') + '/' + THAI_MONTHS_SHORT[d.getMonth()] + '/' + (d.getFullYear() + 543);
+}
+// key ของแคชรายงานประจำวัน คือ "dd/mm/yyyy(ค.ศ.)"
+function dailyCacheKeyFromServerDate(s) {
+  const d = thaiDateStrToDate(s);
+  if (!d) return '';
+  return String(d.getDate()).padStart(2, '0') + '/' + String(d.getMonth() + 1).padStart(2, '0') + '/' + d.getFullYear();
+}
+
+// ⚡ อัปเดตหน้าจอทันทีหลังแอดมินแก้ไข/ลบ (ไม่ต้องรอเซิร์ฟเวอร์ส่งข้อมูลใหม่)
+function applyLocalAttendanceChange(name, origDate, change) {
+  const normT = t => (t && String(t).trim()) ? String(t).trim() : '-';
+  // 1) ตารางหน้าประวัติ
+  let recs = (state.currentReportRecords || []).slice();
+  const idx = recs.findIndex(r => r.name === name && r.date === origDate);
+  if (idx >= 0) {
+    if (change === null) recs.splice(idx, 1);
+    else {
+      const nd = toServerDateStr(change.newDate);
+      recs[idx] = { ...recs[idx], date: nd, inTime: normT(change.inTime), outTime: normT(change.outTime),
+                    note: change.note && change.note.trim() ? change.note.trim() : '-',
+                    rawInTime: normT(change.inTime) !== '-' ? normT(change.inTime) : '99:99' };
+    }
+    Object.keys(state.reportsCache).forEach(k => { state.reportsCache[k].data = recs; state.reportsCache[k].ts = 0; });
+    renderReportsTable(recs, { keepScroll: true });
+  }
+  // 2) รายงานประจำวัน (แคช) — กลับไปหน้าหลักจะเห็นค่าที่แก้ทันที
+  const oldKey = dailyCacheKeyFromServerDate(origDate);
+  const c = state.dailyReportCache[oldKey];
+  if (c && Array.isArray(c.data)) {
+    const sameDay = change && toServerDateStr(change.newDate) === origDate;
+    c.data = c.data.map(r => {
+      if (r.fullName !== name) return r;
+      if (!sameDay) return null;
+      return { ...r, inTime: normT(change.inTime), outTime: normT(change.outTime),
+               note: change.note && change.note.trim() ? change.note.trim() : '-' };
+    }).filter(Boolean);
+    c.ts = 0;
+  }
+}
+
+function afterAttendanceEdited(editedName) {
   invalidateAllReportCaches();
-  Promise.all([loadReports(true), loadDailyReport(true), checkTodayStatus(true)]).catch(() => {});
+  loadReports(true);   // ยืนยันกับเซิร์ฟเวอร์เบื้องหลัง (ตารางคงตำแหน่งเดิม)
+  if (state.user && editedName === state.user.fullName) checkTodayStatus(true);
 }
 async function saveEditAttendance() {
   const btn = document.getElementById('saveEditAttBtn');
@@ -1734,10 +1880,11 @@ async function saveEditAttendance() {
   if (res.success) {
     toast(res.message);
     closeEditAttendanceModal();
-    afterAttendanceEdited();
+    applyLocalAttendanceChange(payload.name, payload.origDate, payload);
+    afterAttendanceEdited(payload.name);
   } else {
     toast(res.message, 'error');
-    if (/ไม่พบข้อมูลเดิม/.test(res.message || '')) { closeEditAttendanceModal(); afterAttendanceEdited(); }
+    if (/ไม่พบข้อมูลเดิม/.test(res.message || '')) { closeEditAttendanceModal(); afterAttendanceEdited(payload.name); }
   }
 }
 async function deleteEditAttendance() {
@@ -1752,8 +1899,10 @@ async function deleteEditAttendance() {
     term: document.getElementById('reportTerm').value
   });
   btn.disabled = false;
-  if (res.success) { toast(res.message); closeEditAttendanceModal(); afterAttendanceEdited(); }
-  else { toast(res.message, 'error'); closeEditAttendanceModal(); afterAttendanceEdited(); }
+  closeEditAttendanceModal();
+  if (res.success) { toast(res.message); applyLocalAttendanceChange(name, date, null); }
+  else toast(res.message, 'error');
+  afterAttendanceEdited(name);
 }
 
 function openPdfModal() {
@@ -1862,8 +2011,10 @@ document.getElementById('profileForm').addEventListener('submit', async (e) => {
     state.user = res.user;
     if (localStorage.getItem('tt_token')) localStorage.setItem('tt_user', JSON.stringify(res.user));
     state.profilePicBase64 = null; state.signatureBase64 = null;
-    clearAllCaches();
-    await initUserSession();
+    // ⚡ ไม่ต้องโหลด session ใหม่ทั้งหมด แค่อัปเดตหน้าจอจากข้อมูลที่ได้กลับมา
+    renderUserHeader(state.user);
+    refreshDashboardMode();
+    invalidateAllReportCaches();
     updateProfileUI();
   } else toast(res.message, 'error');
 });
@@ -2079,7 +2230,7 @@ document.getElementById('saveSettingsBtn').addEventListener('click', async () =>
     toast(res.message);
     state.reportsInited = false;
     clearAllCaches();
-    await loadAdminSettings();
+    loadAdminSettings();   // ⚡ ไม่ต้องรอ ปุ่มกลับมาใช้ได้ทันที
   } else toast(res.message, 'error');
 });
 
